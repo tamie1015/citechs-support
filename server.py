@@ -133,6 +133,71 @@ def init_db() -> None:
             conn.close()
 
 
+def restore_staff_from_google_sheet() -> None:
+    """Restore admin and technician accounts (including passwords) from Google Sheets on startup."""
+    url = GOOGLE_SHEET_WEBHOOK_URL.strip()
+    if not url:
+        return
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        if not payload.get("ok"):
+            return
+
+        with _db_lock:
+            conn = connect()
+            try:
+                now = utc_now()
+                for item in payload.get("staff", []):
+                    username = str(item.get("username") or "").strip()
+                    if not username:
+                        continue
+                    display_name = str(item.get("displayName") or username).strip()
+                    role = str(item.get("role") or "technician").strip().lower()
+                    if role not in {"admin", "technician"}:
+                        role = "technician"
+                    password = str(item.get("password") or "").strip()
+
+                    existing = conn.execute(
+                        "SELECT id FROM users WHERE username = ? COLLATE NOCASE",
+                        (username,),
+                    ).fetchone()
+
+                    if existing:
+                        if password:
+                            salt, pw_hash = hash_password(password)
+                            conn.execute(
+                                """
+                                UPDATE users
+                                SET display_name = ?, role = ?, salt = ?, password_hash = ?, active = 1
+                                WHERE id = ?
+                                """,
+                                (display_name, role, salt, pw_hash, existing["id"]),
+                            )
+                        else:
+                            conn.execute(
+                                "UPDATE users SET display_name = ?, role = ?, active = 1 WHERE id = ?",
+                                (display_name, role, existing["id"]),
+                            )
+                    else:
+                        effective_pw = password if password else "ChangeMe@CIS"
+                        salt, pw_hash = hash_password(effective_pw)
+                        conn.execute(
+                            """
+                            INSERT INTO users (username, display_name, role, salt, password_hash, active, created_at)
+                            VALUES (?, ?, ?, ?, ?, 1, ?)
+                            """,
+                            (username, display_name, role, salt, pw_hash, now),
+                        )
+                conn.commit()
+                print("Restored staff accounts from Google Sheets.")
+            finally:
+                conn.close()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[Google Sheet Restore Warning] Failed to restore staff: {exc}")
+
+
 def user_public(row: sqlite3.Row) -> dict:
     return {
         "id": row["id"],
@@ -902,6 +967,7 @@ class CitechsHandler(SimpleHTTPRequestHandler):
 
 def main() -> None:
     init_db()
+    restore_staff_from_google_sheet()
     server = ThreadingHTTPServer((HOST, PORT), CitechsHandler)
     print(f"CITECHS server running at http://{HOST}:{PORT}/")
     print(f"Admin login: http://{HOST}:{PORT}/staff-login.html")
