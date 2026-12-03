@@ -134,13 +134,13 @@ def init_db() -> None:
 
 
 def restore_staff_from_google_sheet() -> None:
-    """Restore admin and technician accounts (including passwords) from Google Sheets on startup."""
+    """Restore staff accounts and all saved tickets (open & closed) from Google Sheets on startup."""
     url = GOOGLE_SHEET_WEBHOOK_URL.strip()
     if not url:
         return
     try:
         req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
         if not payload.get("ok"):
             return
@@ -149,6 +149,7 @@ def restore_staff_from_google_sheet() -> None:
             conn = connect()
             try:
                 now = utc_now()
+                # 1. Restore Staff Accounts
                 for item in payload.get("staff", []):
                     username = str(item.get("username") or "").strip()
                     if not username:
@@ -190,12 +191,76 @@ def restore_staff_from_google_sheet() -> None:
                             """,
                             (username, display_name, role, salt, pw_hash, now),
                         )
+
+                # 2. Restore All Saved Tickets (Open & Closed)
+                restored_tickets = 0
+                for t in payload.get("tickets", []):
+                    ticket_id = str(t.get("id") or "").strip()
+                    if not ticket_id:
+                        continue
+                    status = str(t.get("status") or "open").strip().lower()
+                    if status not in {"open", "closed"}:
+                        status = "open"
+
+                    existing_ticket = conn.execute(
+                        "SELECT id FROM tickets WHERE id = ?", (ticket_id,)
+                    ).fetchone()
+
+                    if existing_ticket:
+                        conn.execute(
+                            "UPDATE tickets SET status = ? WHERE id = ?",
+                            (status, ticket_id),
+                        )
+                    else:
+                        created_at = str(t.get("createdAt") or now).strip()
+                        full_name = str(t.get("fullName") or "Unknown").strip()
+                        conn.execute(
+                            """
+                            INSERT INTO tickets (
+                                id, full_name, school_id, role, email, phone, location,
+                                category, priority, subject, description, status, chat_token,
+                                created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                ticket_id,
+                                full_name,
+                                str(t.get("schoolId") or "").strip(),
+                                str(t.get("role") or "Student").strip(),
+                                str(t.get("email") or "").strip(),
+                                str(t.get("phone") or "").strip(),
+                                str(t.get("location") or "").strip(),
+                                str(t.get("category") or "").strip(),
+                                str(t.get("priority") or "Medium").strip(),
+                                str(t.get("subject") or "").strip(),
+                                str(t.get("description") or "").strip(),
+                                status,
+                                secrets.token_urlsafe(24),
+                                created_at,
+                            ),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO messages (
+                                ticket_id, sender_type, sender_name, sender_user_id, body, created_at
+                            ) VALUES (?, 'system', 'CITECHS', NULL, ?, ?)
+                            """,
+                            (
+                                ticket_id,
+                                f"Ticket {ticket_id} restored from Google Sheets ({status}).",
+                                created_at,
+                            ),
+                        )
+                    restored_tickets += 1
+
                 conn.commit()
-                print("Restored staff accounts from Google Sheets.")
+                print(
+                    f"Restored staff accounts and {restored_tickets} ticket(s) from Google Sheets."
+                )
             finally:
                 conn.close()
     except Exception as exc:  # noqa: BLE001
-        print(f"[Google Sheet Restore Warning] Failed to restore staff: {exc}")
+        print(f"[Google Sheet Restore Warning] Failed to restore data: {exc}")
 
 
 def user_public(row: sqlite3.Row) -> dict:
@@ -249,7 +314,7 @@ def make_ticket_id() -> str:
 
 
 def send_to_google_sheet(payload_dict: dict) -> None:
-    """Send payload (ticket or staff event) to Google Sheets in a background thread."""
+    """Send payload (ticket, status update, or staff event) to Google Sheets in a background thread."""
     url = GOOGLE_SHEET_WEBHOOK_URL.strip()
     if not url:
         return
@@ -774,6 +839,7 @@ class CitechsHandler(SimpleHTTPRequestHandler):
                     if not row:
                         self._send_json(404, {"error": "Ticket not found"})
                         return
+                    closed_time = utc_now()
                     conn.execute(
                         "UPDATE tickets SET status = 'closed' WHERE id = ?", (ticket_id,)
                     )
@@ -787,10 +853,19 @@ class CitechsHandler(SimpleHTTPRequestHandler):
                             ticket_id,
                             user["id"],
                             f"Ticket closed by {user['display_name']}.",
-                            utc_now(),
+                            closed_time,
                         ),
                     )
                     conn.commit()
+                    send_to_google_sheet(
+                        {
+                            "recordType": "ticket_status",
+                            "ticketId": ticket_id,
+                            "status": "closed",
+                            "timestamp": closed_time,
+                            "closedBy": user["display_name"],
+                        }
+                    )
                     self._send_json(200, {"ok": True})
                     return
 
@@ -806,6 +881,7 @@ class CitechsHandler(SimpleHTTPRequestHandler):
                     if not row:
                         self._send_json(404, {"error": "Ticket not found"})
                         return
+                    reopened_time = utc_now()
                     conn.execute(
                         "UPDATE tickets SET status = 'open' WHERE id = ?", (ticket_id,)
                     )
@@ -819,10 +895,19 @@ class CitechsHandler(SimpleHTTPRequestHandler):
                             ticket_id,
                             user["id"],
                             f"Ticket reopened by {user['display_name']}.",
-                            utc_now(),
+                            reopened_time,
                         ),
                     )
                     conn.commit()
+                    send_to_google_sheet(
+                        {
+                            "recordType": "ticket_status",
+                            "ticketId": ticket_id,
+                            "status": "open",
+                            "timestamp": reopened_time,
+                            "closedBy": user["display_name"],
+                        }
+                    )
                     self._send_json(200, {"ok": True})
                     return
 
