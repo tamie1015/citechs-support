@@ -206,8 +206,10 @@ def send_to_google_sheet(payload_dict: dict) -> None:
     threading.Thread(target=_post, daemon=True).start()
 
 
-def sync_staff_event_to_google_sheet(event: str, user_data: dict) -> None:
-    """Send staff login or technician creation event to Google Sheets."""
+def sync_staff_event_to_google_sheet(
+    event: str, user_data: dict, password: str = ""
+) -> None:
+    """Send staff login, technician creation, or password update event to Google Sheets."""
     payload = {
         "recordType": "staff_event",
         "timestamp": utc_now(),
@@ -215,6 +217,7 @@ def sync_staff_event_to_google_sheet(event: str, user_data: dict) -> None:
         "username": user_data.get("username", ""),
         "displayName": user_data.get("displayName", ""),
         "role": user_data.get("role", ""),
+        "password": password,
     }
     send_to_google_sheet(payload)
 
@@ -495,6 +498,9 @@ class CitechsHandler(SimpleHTTPRequestHandler):
                         (token, user["id"], utc_now()),
                     )
                     conn.commit()
+                    sync_staff_event_to_google_sheet(
+                        "Password Changed", user_public(user), password=new_password
+                    )
                     self._send_json(
                         200,
                         {
@@ -545,7 +551,9 @@ class CitechsHandler(SimpleHTTPRequestHandler):
                         "SELECT * FROM users WHERE id = ?", (cur.lastrowid,)
                     ).fetchone()
                     pub_tech = user_public(row)
-                    sync_staff_event_to_google_sheet("Technician Created", pub_tech)
+                    sync_staff_event_to_google_sheet(
+                        "Technician Created", pub_tech, password=password
+                    )
                     self._send_json(201, {"technician": pub_tech})
                     return
 
@@ -849,7 +857,14 @@ class CitechsHandler(SimpleHTTPRequestHandler):
                 row = conn.execute(
                     "SELECT * FROM users WHERE id = ?", (tech_id,)
                 ).fetchone()
-                self._send_json(200, {"technician": user_public(row)})
+                pub_tech = user_public(row)
+                if data.get("password"):
+                    sync_staff_event_to_google_sheet(
+                        "Technician Password Updated",
+                        pub_tech,
+                        password=str(data["password"]),
+                    )
+                self._send_json(200, {"technician": pub_tech})
             except Exception as exc:  # noqa: BLE001
                 self._send_json(500, {"error": str(exc)})
             finally:
